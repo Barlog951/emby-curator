@@ -7,6 +7,15 @@ by Troy Kelly (inactive since May 2024), distributed under the Apache License 2.
 
 ## [Unreleased]
 
+## [3.4.15] — 2026-12-04
+
+### Fixed
+
+- **`cleanup` keeps a series when someone watched one version of an episode to the end.** Emby reports a series as
+  played only when every version of an episode is played, so a fully watched episode that exists in two versions left
+  the series looking unwatched and selectable. Each user's played episodes are now read, like resumed ones, and their
+  series are protected. A failed or incomplete read stops the run.
+
 ## [3.4.14] — 2026-11-27
 
 ### Fixed
