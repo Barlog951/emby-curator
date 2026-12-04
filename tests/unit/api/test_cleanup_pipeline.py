@@ -1050,7 +1050,7 @@ class TestCheckSeriesPlayAndFavorites:
 
     @pytest.fixture(autouse=True)
     def _no_resume_points(self):
-        """The resumable-episode walk (through the paginator) finds nothing unless a test says so."""
+        """The resumable- and played-episode walks (through the paginator) find nothing unless a test says so."""
         with patch("emby_dedupe.api.pagination.make_http_request",
                    return_value=_make_response({"Items": [], "TotalRecordCount": 0})) as walk:
             self.resume_walk = walk
@@ -1136,17 +1136,19 @@ class TestCheckSeriesPlayAndFavorites:
             {"Id": "s5", "RecursiveItemCount": 6,
              "UserData": {"Played": False, "IsFavorite": False, "UnplayedItemCount": 6, "PlaybackPositionTicks": 0}},
         ])
-        self.resume_walk.return_value = _make_response({
+        resumed_page = _make_response({
             "Items": [{"Id": "e1", "SeriesId": "s5"}, {"Id": "e9", "SeriesId": "not-a-candidate"}],
             "TotalRecordCount": 2,
         })
+        empty = _make_response({"Items": [], "TotalRecordCount": 0})
+        self._serve_walks({"IsResumable": [empty, resumed_page]})
         played, fav = _check_series_play_and_favorites(MagicMock(), "http://emby", self.USERS, ["s5"])
         assert played == {"s5"}
         assert fav == set()
-        params = self.resume_walk.call_args.kwargs["params"]
-        assert self.resume_walk.call_args[0][2] == "http://emby/Users/u2/Items"
+        resume_call = self._walk_calls("IsResumable")[-1]
+        params = resume_call.kwargs["params"]
+        assert resume_call[0][2] == "http://emby/Users/u2/Items"
         assert params["IncludeItemTypes"] == "Episode"
-        assert params["Filters"] == "IsResumable"
         assert params["Recursive"] == "true"
         assert params["Fields"] == "SeriesId"
 
@@ -1158,6 +1160,89 @@ class TestCheckSeriesPlayAndFavorites:
         client = MagicMock()
         with pytest.raises(EmbyReadError, match="resumable episodes of user u1"):
             _check_series_play_and_favorites(client, "http://emby", self.USERS, ["s1"])
+
+    def _walk_calls(self, episode_filter):
+        """The paginator requests made for one episode filter, in order."""
+        return [c for c in self.resume_walk.call_args_list if c.kwargs["params"]["Filters"] == episode_filter]
+
+    def _serve_walks(self, pages_by_filter):
+        """Answer each episode walk from its own list of responses (an exception is raised)."""
+        queues = {flt: iter(pages) for flt, pages in pages_by_filter.items()}
+
+        def serve(_client, _method, _endpoint, params=None, **_kwargs):
+            queue = queues.get(params["Filters"])
+            reply = next(queue) if queue else _make_response({"Items": [], "TotalRecordCount": 0})
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        self.resume_walk.side_effect = serve
+
+    @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
+    def test_one_played_version_of_a_two_version_episode_protects_the_series(self, mock_req):
+        """One version of a two-version episode watched to the end: the series row shows nothing, the series stays."""
+        mock_req.return_value = self._series_items_response([
+            {"Id": "s6", "RecursiveItemCount": 2,
+             "UserData": {"Played": False, "IsFavorite": False, "UnplayedItemCount": 2, "PlaybackPositionTicks": 0}},
+        ])
+        played_page = _make_response({
+            "Items": [{"Id": "e13-360p", "SeriesId": "s6"}, {"Id": "e40", "SeriesId": "not-a-candidate"}],
+            "TotalRecordCount": 2,
+        })
+        empty = _make_response({"Items": [], "TotalRecordCount": 0})
+        self._serve_walks({"IsPlayed": [empty, played_page]})
+        played, fav = _check_series_play_and_favorites(MagicMock(), "http://emby", self.USERS, ["s6"])
+        assert played == {"s6"}
+        assert fav == set()
+        played_calls = self._walk_calls("IsPlayed")
+        assert [c[0][2] for c in played_calls] == ["http://emby/Users/u1/Items", "http://emby/Users/u2/Items"]
+        params = played_calls[-1].kwargs["params"]
+        assert params["IncludeItemTypes"] == "Episode"
+        assert params["Recursive"] == "true"
+        assert params["Fields"] == "SeriesId"
+
+    @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
+    def test_played_episode_of_another_series_protects_nothing(self, mock_req):
+        """Played episodes of series that are not candidates leave the candidates unprotected."""
+        mock_req.return_value = self._series_items_response([
+            {"Id": "s7", "RecursiveItemCount": 4,
+             "UserData": {"Played": False, "IsFavorite": False, "UnplayedItemCount": 4}},
+        ])
+        other = _make_response({"Items": [{"Id": "e1", "SeriesId": "s8"}], "TotalRecordCount": 1})
+        self._serve_walks({"IsPlayed": [other, other]})
+        played, _fav = _check_series_play_and_favorites(MagicMock(), "http://emby", self.USERS, ["s7"])
+        assert played == set()
+
+    @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
+    def test_each_episode_filter_is_read_on_its_own(self, mock_req):
+        """Resumable and played episodes are separate walks, never one combined Filters value."""
+        mock_req.return_value = self._series_items_response([])
+        _check_series_play_and_favorites(MagicMock(), "http://emby", [{"Id": "u1", "Name": "User1"}], ["s1"])
+        filters = [c.kwargs["params"]["Filters"] for c in self.resume_walk.call_args_list]
+        assert filters == ["IsResumable", "IsPlayed"]
+
+    @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
+    def test_played_episode_read_failure_stops_the_run(self, mock_req):
+        """A user's played episodes cannot be read: the run stops instead of guessing."""
+        mock_req.return_value = self._series_items_response([])
+        self._serve_walks({"IsPlayed": [httpx.RequestError("boom")]})
+        client = MagicMock()
+        with pytest.raises(EmbyReadError, match="played episodes of user u1"):
+            _check_series_play_and_favorites(client, "http://emby", self.USERS, ["s1"])
+
+    @patch("emby_dedupe.api.cleanup_pipeline.PAGE_SIZE", 2)
+    @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
+    def test_short_played_episode_listing_stops_the_run(self, mock_req):
+        """A played episode beyond a too-low total is found, and the mismatch stops the run."""
+        mock_req.return_value = self._series_items_response([])
+        self._serve_walks({"IsPlayed": [
+            _make_response({"Items": [{"Id": "e1", "SeriesId": "s2"}, {"Id": "e2", "SeriesId": "s2"}],
+                            "TotalRecordCount": 2}),
+            _make_response({"Items": [{"Id": "e3", "SeriesId": "s1"}], "TotalRecordCount": 2}),
+        ]})
+        client, users = MagicMock(), [{"Id": "u1", "Name": "User1"}]
+        with pytest.raises(EmbyReadError, match="read 3 records, Emby reported 2"):
+            _check_series_play_and_favorites(client, "http://emby", users, ["s1"])
 
     @patch("emby_dedupe.api.cleanup_pipeline.make_http_request")
     def test_chunk_size_50(self, mock_req):

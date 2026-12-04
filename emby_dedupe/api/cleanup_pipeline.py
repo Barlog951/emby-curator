@@ -1068,6 +1068,22 @@ def _check_user_series_status(
         warn_label="series UserData", classifier=_classify_series_items,
     )
     _add_resumed_series(client, endpoint, uid, candidate_ids, played_ids)
+    _add_played_episode_series(client, endpoint, uid, candidate_ids, played_ids)
+
+
+def _user_episode_params(episode_filter: str) -> dict:
+    """Query parameters for one user's episodes matching ``episode_filter``, with their SeriesId.
+
+    Each filter is read in its own walk: how Emby combines several values in ``Filters``
+    is not relied on.
+    """
+    return {
+        "IncludeItemTypes": "Episode",
+        "Filters": episode_filter,
+        "Recursive": "true",
+        "Fields": "SeriesId",
+        "Limit": str(PAGE_SIZE),
+    }
 
 
 def _add_resumed_series(
@@ -1094,18 +1110,45 @@ def _add_resumed_series(
         EmbyReadError: The resumable episodes could not be read completely.
     """
     wanted = set(candidate_ids)
-    params = {
-        "IncludeItemTypes": "Episode",
-        "Filters": "IsResumable",
-        "Recursive": "true",
-        "Fields": "SeriesId",
-        "Limit": str(PAGE_SIZE),
-    }
+    params = _user_episode_params("IsResumable")
     for page_items, _total in paginate_emby_items(
         client, endpoint, params, error_context=f"fetch resumable episodes of user {uid}", complete=True
     ):
         resumed_series_ids = {sid for ep in page_items if (sid := ep.get("SeriesId")) in wanted}
         played_ids.update(resumed_series_ids)
+
+
+def _add_played_episode_series(
+    client: httpx.Client,
+    endpoint: str,
+    uid: str,
+    candidate_ids: list[str],
+    played_ids: set[str],
+) -> None:
+    """Count a candidate series as played when this user has fully watched any of its episodes.
+
+    Emby counts an episode that exists in several versions as played at series level only
+    when every version is played. Watching one version to the end therefore leaves the
+    series' UnplayedItemCount at the total and Played false, although the episode itself
+    is listed as played. The user's played episodes are read and their series protected.
+
+    Args:
+        client: Configured httpx client with auth headers.
+        endpoint: The user's ``/Users/{uid}/Items`` endpoint.
+        uid: Emby user ID (for the error message).
+        candidate_ids: Candidate series IDs.
+        played_ids: Mutable set of played series IDs (updated in place).
+
+    Raises:
+        EmbyReadError: The played episodes could not be read completely.
+    """
+    wanted = set(candidate_ids)
+    params = _user_episode_params("IsPlayed")
+    for page_items, _total in paginate_emby_items(
+        client, endpoint, params, error_context=f"fetch played episodes of user {uid}", complete=True
+    ):
+        watched_series_ids = {sid for ep in page_items if (sid := ep.get("SeriesId")) in wanted}
+        played_ids.update(watched_series_ids)
 
 
 def _check_series_play_and_favorites(
@@ -1118,7 +1161,8 @@ def _check_series_play_and_favorites(
 
     A series is considered played if Played=True OR UnplayedItemCount < RecursiveItemCount
     for any user (partial watch counts), or if any user has a resume point on one of its
-    episodes. Candidates are chunked into 50-item groups.
+    episodes or has played one of its episodes to the end. Candidates are chunked into
+    50-item groups.
 
     Returns:
         Tuple of (played_ids, favorited_ids).
